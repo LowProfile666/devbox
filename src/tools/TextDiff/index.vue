@@ -69,6 +69,18 @@ function segClass(seg: CharSegment): string {
   return 'seg-eq'
 }
 
+/** 合并视图里「修改」拆成 -/+ 两行：底色跟方向走（删红 / 增绿），
+ *  「这是一处修改」由左侧橙色标识条和橙色行号表达，不至于和纯新增/纯删除混淆 */
+function uniCellClass(row: UniRow): string {
+  if (row.kind === 'mod') return row.sign === '+' ? 'cell-add' : 'cell-del'
+  return cellClass(row.kind, row.sign === '+' ? 'right' : 'left')
+}
+
+function uniSignClass(row: UniRow): string {
+  if (row.kind === 'mod') return row.sign === '+' ? 'sign-add' : 'sign-del'
+  return 'sign-' + row.kind
+}
+
 function swapSides() {
   const temp = leftText.value
   leftText.value = rightText.value
@@ -148,6 +160,11 @@ function copyDiff() {
     <div class="diff-panel">
       <div class="diff-head">
         <span class="diff-title">对比结果</span>
+        <span class="legend">
+          <span class="legend-item"><i class="legend-dot legend-add" />新增</span>
+          <span class="legend-item"><i class="legend-dot legend-del" />删除</span>
+          <span class="legend-item"><i class="legend-dot legend-mod" />修改</span>
+        </span>
         <span v-if="truncated" class="panel-stat">内容较多，仅显示前 {{ MAX_RENDER_ROWS }} 行，复制的差异为完整内容</span>
       </div>
 
@@ -161,7 +178,12 @@ function copyDiff() {
           <span class="col-no">行</span>
           <span class="col-line">目标文本</span>
         </div>
-        <div v-for="(row, index) in visibleRows" :key="index" class="split-row">
+        <div
+          v-for="(row, index) in visibleRows"
+          :key="index"
+          class="split-row"
+          :class="'row-' + row.kind"
+        >
           <span class="col-no">{{ row.leftNo ?? '' }}</span>
           <span class="col-line line" :class="cellClass(row.kind, 'left')">
             <span v-for="(seg, si) in row.leftSegs" :key="si" :class="segClass(seg)">{{ seg.text }}</span>
@@ -174,11 +196,11 @@ function copyDiff() {
       </div>
 
       <div v-else class="diff-scroll">
-        <div v-for="(row, index) in unifiedRows" :key="index" class="uni-row">
+        <div v-for="(row, index) in unifiedRows" :key="index" class="uni-row" :class="'row-' + row.kind">
           <span class="col-no">{{ row.noLeft ?? '' }}</span>
           <span class="col-no">{{ row.noRight ?? '' }}</span>
-          <span class="sign" :class="'sign-' + row.kind">{{ row.sign }}</span>
-          <span class="line uni-line" :class="cellClass(row.kind, row.sign === '+' ? 'right' : 'left')">
+          <span class="sign" :class="uniSignClass(row)">{{ row.sign }}</span>
+          <span class="line uni-line" :class="uniCellClass(row)">
             <span v-for="(seg, si) in row.segs" :key="si" :class="segClass(seg)">{{ seg.text }}</span>
           </span>
         </div>
@@ -188,7 +210,38 @@ function copyDiff() {
 </template>
 
 <style scoped>
-.text-diff { padding: 0; max-width: 100%; margin: 0 auto; font-size: 13px; }
+.text-diff {
+  padding: 0;
+  max-width: 100%;
+  margin: 0 auto;
+  font-size: 13px;
+
+  /* 差异配色三件套：主色（左侧标识条 / 行号 / 统计）、行底色、字符级高亮。
+     行底色只负责「这行变了」，字符级高亮才是真正要看清的地方，所以字符层明显更重 */
+  --diff-add: #2da44e;
+  --diff-del: #cf222e;
+  --diff-mod: #bf8700;
+  --diff-add-bg: rgba(45, 164, 78, 0.13);
+  --diff-del-bg: rgba(207, 34, 46, 0.12);
+  --diff-mod-bg: rgba(191, 135, 0, 0.14);
+  --diff-add-seg: rgba(45, 164, 78, 0.42);
+  --diff-del-seg: rgba(207, 34, 46, 0.32);
+  --diff-empty-bg: rgba(134, 144, 156, 0.07);
+}
+
+/* 暗色下同一套色相提亮一档：浅色底上的绿红光在深底上会发灰，必须换更亮的色相 */
+html.dark .text-diff {
+  --diff-add: #3fb950;
+  --diff-del: #f85149;
+  --diff-mod: #d29922;
+  --diff-add-bg: rgba(63, 185, 80, 0.17);
+  --diff-del-bg: rgba(248, 81, 73, 0.16);
+  --diff-mod-bg: rgba(210, 153, 34, 0.17);
+  --diff-add-seg: rgba(63, 185, 80, 0.5);
+  --diff-del-seg: rgba(248, 81, 73, 0.45);
+  --diff-empty-bg: rgba(134, 144, 156, 0.06);
+}
+
 h2 { margin: 0 0 4px; font-size: 20px; font-weight: 600; }
 .desc { color: var(--text-secondary); margin: 0 0 12px; font-size: 13px; }
 
@@ -213,15 +266,23 @@ h2 { margin: 0 0 4px; font-size: 20px; font-weight: 600; }
 
 .stats-bar { display: flex; gap: 16px; padding: 8px 12px; margin: 12px 0; background: var(--bg-card); border-radius: 6px; font-size: 12px; color: var(--text-primary); flex-wrap: wrap; }
 .stat strong { color: var(--text-primary); }
-.stat-add { color: #67c23a; }
-.stat-del { color: #f56c6c; }
-.stat-mod { color: #e6a23c; }
+.stat-add { color: var(--diff-add); }
+.stat-del { color: var(--diff-del); }
+.stat-mod { color: var(--diff-mod); }
 .stat-same { color: var(--text-secondary); }
 
 .diff-panel { background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 8px; padding: 12px; }
 .diff-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 8px; }
 .diff-title { font-size: 13px; font-weight: 500; color: var(--text-primary); }
 .diff-empty { padding: 28px 12px; text-align: center; font-size: 12px; color: var(--text-secondary); background: var(--bg-main); border-radius: 6px; }
+
+/* 图例：颜色含义直接标在结果区右上角，不用回头查说明 */
+.legend { display: inline-flex; align-items: center; gap: 12px; margin-left: auto; margin-right: 4px; font-size: 11px; color: var(--text-secondary); white-space: nowrap; }
+.legend-item { display: inline-flex; align-items: center; gap: 4px; }
+.legend-dot { width: 8px; height: 8px; border-radius: 2px; }
+.legend-add { background: var(--diff-add); }
+.legend-del { background: var(--diff-del); }
+.legend-mod { background: var(--diff-mod); }
 
 /* 滚动容器：行高固定，长文本只在容器内滚动，不把整页撑开 */
 .diff-scroll { max-height: 460px; overflow: auto; background: var(--bg-main); border: 1px solid var(--border-color); border-radius: 6px; font-family: 'Consolas', 'Courier New', monospace; font-size: 12.5px; line-height: 1.6; }
@@ -237,29 +298,30 @@ h2 { margin: 0 0 4px; font-size: 20px; font-weight: 600; }
 
 .uni-row { display: grid; grid-template-columns: 40px 40px 16px minmax(0, 1fr); }
 .uni-line { padding: 0 8px; }
-.sign { text-align: center; user-select: none; color: var(--text-secondary); }
-.sign-add { color: #67c23a; }
-.sign-del { color: #f56c6c; }
-.sign-mod { color: #e6a23c; }
+.sign { text-align: center; user-select: none; color: var(--text-secondary); font-weight: 600; }
+.sign-add { color: var(--diff-add); }
+.sign-del { color: var(--diff-del); }
+.sign-mod { color: var(--diff-mod); }
 
-/* 行底色区分四种状态；行内再叠加字符级高亮 */
+/* 左侧 3px 标识条：扫一眼就能看出这段是新增/删除/修改，不依赖颜色深浅去辨 */
+.row-add { box-shadow: inset 3px 0 0 var(--diff-add); }
+.row-del { box-shadow: inset 3px 0 0 var(--diff-del); }
+.row-mod { box-shadow: inset 3px 0 0 var(--diff-mod); }
+
+/* 行底色；行内再叠加字符级高亮 */
 .cell-equal { background: transparent; }
-.cell-add { background: rgba(103, 194, 58, 0.12); }
-.cell-del { background: rgba(245, 108, 108, 0.12); }
-.cell-mod { background: rgba(230, 162, 60, 0.12); }
-.cell-empty { background: rgba(134, 144, 156, 0.06); }
+.cell-add { background: var(--diff-add-bg); }
+.cell-del { background: var(--diff-del-bg); }
+.cell-mod { background: var(--diff-mod-bg); }
+.cell-empty { background: var(--diff-empty-bg); }
 
-.seg-add { background: rgba(103, 194, 58, 0.4); border-radius: 2px; }
-.seg-del { background: rgba(245, 108, 108, 0.4); border-radius: 2px; }
+/* 行号跟着行状态染色，配合左侧标识条定位 */
+.row-add .col-no { color: var(--diff-add); }
+.row-del .col-no { color: var(--diff-del); }
+.row-mod .col-no { color: var(--diff-mod); }
+
+/* 字符级：底色 + 1px 同色描边，避免差一两个字时只看到一小截浅色块 */
+.seg-add { background: var(--diff-add-seg); box-shadow: 0 0 0 1px var(--diff-add-seg); border-radius: 2px; }
+.seg-del { background: var(--diff-del-seg); box-shadow: 0 0 0 1px var(--diff-del-seg); border-radius: 2px; }
 .seg-eq { background: transparent; }
-
-html.dark h2 { color: var(--text-primary); }
-html.dark .desc { color: var(--text-secondary); }
-html.dark .opt-label { color: var(--text-secondary); }
-html.dark .panel-stat { color: var(--text-secondary); }
-html.dark .stats-bar { background: var(--bg-card); }
-html.dark .diff-panel { background: var(--bg-card); border-color: var(--border-color); }
-html.dark .diff-scroll { background: var(--bg-main); border-color: var(--border-color); }
-html.dark .diff-title { color: var(--text-primary); }
-html.dark .col-no { color: var(--text-secondary); }
 </style>

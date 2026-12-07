@@ -170,26 +170,81 @@ function pushSegment(list: CharSegment[], type: CharSegment['type'], text: strin
   else list.push({ type, text })
 }
 
-/** 行内字符级差异：返回左右两侧各自的片段序列 */
-function diffChars(left: string, right: string, ignoreCase: boolean): { left: CharSegment[]; right: CharSegment[] } {
+/** 行内字符级差异：返回左右两侧各自的片段序列。
+ *
+ *  ignoreWhitespace 打开时，空白字符不参与比较：先只对非空白字符做 LCS，
+ *  再把各侧原有的空白按位置补回成 equal 片段。否则「这行还有别的改动」时，
+ *  空格/制表符的差异也会被标成红绿，和「忽略空白」的预期相反。 */
+function diffChars(
+  left: string,
+  right: string,
+  options: DiffOptions
+): { left: CharSegment[]; right: CharSegment[] } {
   const a = toChars(left)
   const b = toChars(right)
+  const ignoreCase = options.ignoreCase
   const eq = ignoreCase ? (x: string, y: string) => x.toLowerCase() === y.toLowerCase() : undefined
-  const ops = diffIndices(a, b, MAX_CHAR_CELLS, eq)
+
+  // 参与比较的下标（忽略空白时跳过空白字符），以及对应的比较字符
+  const indexA: number[] = []
+  const indexB: number[] = []
+  const cmpA: string[] = []
+  const cmpB: string[] = []
+  for (let i = 0; i < a.length; i++) {
+    if (options.ignoreWhitespace && /\s/.test(a[i])) continue
+    indexA.push(i)
+    cmpA.push(a[i])
+  }
+  for (let j = 0; j < b.length; j++) {
+    if (options.ignoreWhitespace && /\s/.test(b[j])) continue
+    indexB.push(j)
+    cmpB.push(b[j])
+  }
+
+  const ops = diffIndices(cmpA, cmpB, MAX_CHAR_CELLS, eq)
 
   const leftSegs: CharSegment[] = []
   const rightSegs: CharSegment[] = []
-  for (const op of ops) {
-    if (op.type === 'equal') {
-      const ch = a[op.ai as number]
-      pushSegment(leftSegs, 'equal', ch)
-      pushSegment(rightSegs, 'equal', ch)
-    } else if (op.type === 'del') {
-      pushSegment(leftSegs, 'del', a[op.ai as number])
-    } else {
-      pushSegment(rightSegs, 'add', b[op.bi as number])
+  let lp = 0
+  let rp = 0
+  // 把还没输出的（被忽略的）字符按 equal 补回去，保证渲染时原文一字不差
+  const flushLeft = (upto: number) => {
+    if (upto > lp) {
+      pushSegment(leftSegs, 'equal', a.slice(lp, upto).join(''))
+      lp = upto
     }
   }
+  const flushRight = (upto: number) => {
+    if (upto > rp) {
+      pushSegment(rightSegs, 'equal', b.slice(rp, upto).join(''))
+      rp = upto
+    }
+  }
+
+  for (const op of ops) {
+    if (op.type === 'equal') {
+      const i = indexA[op.ai as number]
+      const j = indexB[op.bi as number]
+      flushLeft(i)
+      flushRight(j)
+      pushSegment(leftSegs, 'equal', a[i])
+      pushSegment(rightSegs, 'equal', b[j])
+      lp = i + 1
+      rp = j + 1
+    } else if (op.type === 'del') {
+      const i = indexA[op.ai as number]
+      flushLeft(i)
+      pushSegment(leftSegs, 'del', a[i])
+      lp = i + 1
+    } else {
+      const j = indexB[op.bi as number]
+      flushRight(j)
+      pushSegment(rightSegs, 'add', b[j])
+      rp = j + 1
+    }
+  }
+  flushLeft(a.length)
+  flushRight(b.length)
   return { left: leftSegs, right: rightSegs }
 }
 
@@ -257,7 +312,20 @@ export function diffText(leftText: string, rightText: string, options: DiffOptio
     for (let k = 0; k < pairs; k++) {
       const l = left[dels[k]]
       const r = right[adds[k]]
-      const segs = diffChars(l.text, r.text, options.ignoreCase)
+      // 归一化后相同：差异只落在被忽略的大小写/空白上，按「相同行」输出，不产生高亮
+      if (l.key === r.key) {
+        rows.push({
+          kind: 'equal',
+          leftNo: l.no,
+          rightNo: r.no,
+          left: l.text,
+          right: r.text,
+          leftSegs: sameSegments(l.text),
+          rightSegs: sameSegments(r.text),
+        })
+        continue
+      }
+      const segs = diffChars(l.text, r.text, options)
       rows.push({
         kind: 'mod',
         leftNo: l.no,
