@@ -8,19 +8,62 @@ import HomePage from './toolbox/HomePage.vue'
 import SettingsPanel from './toolbox/SettingsPanel.vue'
 import { toolMap, type Tool } from './toolbox/tools'
 import { emitToolEnter } from './toolbox/enterBus'
-import { quickActions } from './toolbox/quickActions'
+import { quickActions, prefetchRandomText } from './toolbox/quickActions'
 import { quickQrCapture, quickQrReadClipboard, type QrQuickResult } from './toolbox/qrcodeQuick'
 import { favoriteTools } from './toolbox/favorites'
 import { copyToClipboard, notify, showMainWindow, storage } from './host'
+import { toggleTheme } from './host/theme'
 import { applyShortcuts, loadShortcuts } from './host/shortcuts'
+import { syncCloseAction } from './host/closeAction'
+import { loadBackground } from './host/background'
 
 const layoutRef = ref<InstanceType<typeof DesktopLayout> | null>(null)
 
 // 多标签状态：已开 tab（按打开顺序）+ 当前激活 code（空串 = 显示首页）。
 // 'settings' 是虚拟标签：不在 toolMap 里，模板中单独渲染设置页。
 const SETTINGS_TAB: Tool = { code: 'settings', explain: '设置', icon: '', component: null as never }
-const openTabCodes = ref<string[]>([])
-const activeCode = ref('')
+
+// 标签页重启恢复：持久化已开标签 + 当前激活，启动时过滤掉已不存在的 code
+const TABS_KEY = 'devbox.tabs'
+
+function loadTabs(): { codes: string[]; active: string } {
+  try {
+    const raw = storage.get(TABS_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as { codes?: unknown; active?: unknown }
+      const codes = [
+        ...new Set(
+          Array.isArray(parsed.codes)
+            ? (parsed.codes as unknown[]).filter(
+                (c): c is string => typeof c === 'string' && (c === 'settings' || toolMap.has(c))
+              )
+            : []
+        ),
+      ]
+      const active =
+        typeof parsed.active === 'string' && codes.includes(parsed.active) ? parsed.active : ''
+      return { codes, active }
+    }
+  } catch {
+    // 存储损坏时从空标签开始
+  }
+  return { codes: [], active: '' }
+}
+
+const initialTabs = loadTabs()
+const openTabCodes = ref<string[]>(initialTabs.codes)
+const activeCode = ref(initialTabs.active)
+
+watch(
+  [openTabCodes, activeCode],
+  () => {
+    storage.set(
+      TABS_KEY,
+      JSON.stringify({ codes: openTabCodes.value, active: activeCode.value })
+    )
+  },
+  { deep: true }
+)
 
 // 常用工具：按打开次数统计
 const USAGE_KEY = 'devbox.toolUsage'
@@ -137,15 +180,39 @@ function onKeydown(event: KeyboardEvent) {
 
 const unlisteners: UnlistenFn[] = []
 
+/** 快捷键注册失败清单：非空时下次窗口回前台重新下发，把被旧实例占走的注册抢回来 */
+let shortcutFailures: string[] = []
+
+async function applyShortcutsWithRetry() {
+  shortcutFailures = await applyShortcuts(loadShortcuts())
+}
+
 onMounted(async () => {
   loadUsage()
   // 启动时把保存的快捷键下发给 Rust；失败条目在设置面板里会提示，这里静默
-  void applyShortcuts(loadShortcuts())
+  void applyShortcutsWithRetry()
+  // 关闭动作在 Rust 侧是内存态，重启后需补一次同步，否则设置页没打开前 ✕ 的行为是默认值
+  void syncCloseAction()
+  // 全局背景：图片在数据目录里，启动时拉一次 data URL
+  void loadBackground()
+  // 预热随机文案缓存：快捷键复制时才能同步取到，不用等网络
+  void prefetchRandomText()
 
   // 全局快捷键唤起主窗后，Rust 广播 app-shown，把光标放进搜索框
   unlisteners.push(
     await listen('app-shown', () => {
       layoutRef.value?.focusSearch()
+      // 窗口回前台是补随机文案缓存的好时机（隐藏时定时器被节流，不主动补）
+      void prefetchRandomText()
+      // 启动时有注册失败的（被旧实例占用等），回前台时重试抢回注册
+      if (shortcutFailures.length) void applyShortcutsWithRetry()
+    })
+  )
+
+  // 托盘菜单「切换浅色 / 深色」：主题状态在前端，Rust 只转发
+  unlisteners.push(
+    await listen('tray-toggle-theme', () => {
+      toggleTheme()
     })
   )
 

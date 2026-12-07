@@ -4,6 +4,7 @@
  * 为什么注册放在 Rust：窗口隐藏后 WebView 的 JS 回调可能被节流，而 Rust 侧收到的是
  * 系统级 WM_HOTKEY，始终可靠。前端只负责「收集用户按了什么键」，注册和派发都在 Rust。
  */
+import { ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { storage } from './index'
 
@@ -55,8 +56,12 @@ export function loadShortcuts(): ShortcutConfig {
   }
 }
 
+/** 当前「唤起 / 隐藏主窗口」快捷键；saveShortcuts 时同步，供状态栏等处响应式展示 */
+export const toggleShortcut = ref(loadShortcuts().toggle)
+
 export function saveShortcuts(config: ShortcutConfig): void {
   storage.set(KEY, JSON.stringify(config))
+  toggleShortcut.value = config.toggle
 }
 
 /**

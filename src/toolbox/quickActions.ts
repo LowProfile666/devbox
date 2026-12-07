@@ -40,7 +40,7 @@ function pickOffline(): string {
   return OFFLINE_POOL[Math.floor(Math.random() * OFFLINE_POOL.length)].content
 }
 
-function fetchWithTimeout(url: string, ms = 6000): Promise<Response> {
+function fetchWithTimeout(url: string, ms = 3000): Promise<Response> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), ms)
   return fetch(url, { signal: controller.signal }).finally(() => clearTimeout(timer))
@@ -69,6 +69,32 @@ async function fetchHitokoto(cats: string[]): Promise<string> {
   } catch {
     return pickOffline()
   }
+}
+
+// ---------- 随机文案缓存 ----------
+// 快捷键路径必须即时响应：隐藏窗口里 setTimeout 被节流、网络挂起时 3s 超时也会失效，
+// 在线等待必然卡。改为缓存优先：按键时同步取一条（空则离线句池兜底），后台再补。
+interface CachedText {
+  key: string
+  content: string
+}
+
+const TEXT_CACHE_MAX = 5
+const textCache: CachedText[] = []
+
+function randomtextKey(source: string, cats: string[]): string {
+  return source === 'hitokoto' ? `hitokoto:${[...cats].sort().join('')}` : 'poem'
+}
+
+/** 后台补缓存：成功失败都静默，不影响任何界面；启动/窗口回前台/消费后调用 */
+export async function prefetchRandomText(): Promise<void> {
+  const s = useToolSettings('randomtext')
+  const key = randomtextKey(s.source, s.hitokotoCats)
+  if (textCache.filter((item) => item.key === key).length >= TEXT_CACHE_MAX) return
+  const content =
+    s.source === 'hitokoto' ? await fetchHitokoto(s.hitokotoCats) : await fetchPoem()
+  textCache.push({ key, content })
+  if (textCache.length > TEXT_CACHE_MAX) textCache.splice(0, textCache.length - TEXT_CACHE_MAX)
 }
 
 /** 工具 code -> 生成动作；返回值就是要写进剪贴板的文本 */
@@ -126,10 +152,14 @@ export const quickActions: Record<string, () => string | Promise<string>> = {
     return hslToHex(rand[0] % 360, (rand[1] % 60) + 40, (rand[2] % 40) + 30)
   },
 
-  // 与 RandomText 页面共用同一份配置（内容源/一言分类）
+  // 同步返回：缓存取一条、空则离线句池，绝不等待网络——隐藏窗口里等网络等于按键没反应
   randomtext: () => {
     const s = useToolSettings('randomtext')
-    return s.source === 'hitokoto' ? fetchHitokoto(s.hitokotoCats) : fetchPoem()
+    const key = randomtextKey(s.source, s.hitokotoCats)
+    const idx = textCache.findIndex((item) => item.key === key)
+    const content = idx === -1 ? pickOffline() : textCache.splice(idx, 1)[0].content
+    void prefetchRandomText()
+    return content
   },
 }
 

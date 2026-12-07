@@ -12,6 +12,14 @@ import {
   type ShortcutConfig,
 } from '../host/shortcuts'
 import { setThemeMode, themeMode, type ThemeMode } from '../host/theme'
+import { closeAction, setCloseAction, type CloseAction } from '../host/closeAction'
+import {
+  backgroundOpacity,
+  backgroundUrl,
+  chooseBackground,
+  clearBackground,
+  setOpacity,
+} from '../host/background'
 import { categories } from './tools'
 import { supportsQuickCopy } from './quickActions'
 import { copyToClipboard, storage as kvStore } from '../host'
@@ -237,7 +245,49 @@ function copyPath(path: string) {
   copyToClipboard(path).then(() => ElMessage.success('路径已复制'))
 }
 
+// ---------- 设置导出 / 导入 ----------
+// 只搬文本类设置（localStorage 里 devbox.* 全部）；背景图片文件在数据目录里，不包含。
+// 导入后直接重载：各模块都在启动时读自己的配置，重载是最可靠的生效方式。
+
+async function exportSettings() {
+  const data: Record<string, string> = {}
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i)
+    if (key && key.startsWith('devbox.')) data[key] = localStorage.getItem(key) ?? ''
+  }
+  try {
+    const path = await invoke<string | null>('export_text_file', {
+      content: JSON.stringify(data, null, 2),
+    })
+    if (path) ElMessage.success('设置已导出')
+  } catch (e) {
+    ElMessage.error(`导出失败：${e}`)
+  }
+}
+
+async function importSettings() {
+  try {
+    const raw = await invoke<string | null>('read_text_file')
+    if (!raw) return
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    const entries = Object.entries(parsed).filter(
+      ([key, value]) => key.startsWith('devbox.') && typeof value === 'string'
+    )
+    if (!entries.length) {
+      ElMessage.warning('文件里没有可导入的设置')
+      return
+    }
+    for (const [key, value] of entries) kvStore.set(key, value as string)
+    ElMessage.success('已导入，即将重载生效')
+    setTimeout(() => location.reload(), 800)
+  } catch (e) {
+    ElMessage.error(`导入失败：${e}`)
+  }
+}
+
 // ---------- 主题 / 加载 / 保存 ----------
+
+const appVersion = ref('')
 
 const themeOptions: { value: ThemeMode; label: string }[] = [
   { value: 'system', label: '跟随系统' },
@@ -247,6 +297,22 @@ const themeOptions: { value: ThemeMode; label: string }[] = [
 
 function onThemeChange(mode: ThemeMode) {
   setThemeMode(mode)
+}
+
+async function onChooseBackground() {
+  try {
+    await chooseBackground()
+  } catch (e) {
+    ElMessage.error(`设置背景失败：${e}`)
+  }
+}
+
+async function onClearBackground() {
+  try {
+    await clearBackground()
+  } catch (e) {
+    ElMessage.error(`清除背景失败：${e}`)
+  }
 }
 
 function loadDraft() {
@@ -269,13 +335,16 @@ function loadDraft() {
 
 onMounted(async () => {
   loadDraft()
-  // 行为设置：开机自启状态 + 把持久化的关闭动作同步给 Rust（Rust 内存态重启即失）
   try {
     autostartOn.value = await isAutostartEnabled()
   } catch {
     // 查询失败就按未开启展示，不影响其它设置
   }
-  void invoke('set_close_action', { action: closeAction.value })
+  // 进页面核对一次注册状态：启动时的失败否则在行上没有标记
+  void applyShortcuts(configOfDraft()).then((failed) => (failedIds.value = new Set(failed)))
+  invoke<string>('app_version')
+    .then((v) => (appVersion.value = v))
+    .catch(() => {})
 })
 
 function resetDefaults() {
@@ -291,16 +360,28 @@ function resetDefaults() {
  * 快捷键修改即时生效：每次变更后整份持久化并下发给 Rust 重注册。
  * 成功静默，失败才提示（比如组合键被其它程序占用）。
  */
-async function applyNow() {
-  const config: ShortcutConfig = {
+function configOfDraft(): ShortcutConfig {
+  return {
     toggle: draft.toggle,
     tools: { ...draft.tools },
     copies: { ...draft.copies },
     pastes: { ...draft.pastes },
     actions: { ...draft.actions },
   }
+}
+
+/** 注册失败的快捷键 id：行上持久标红，否则提示一闪而过就不知道哪条没生效 */
+const failedIds = ref<Set<string>>(new Set())
+
+function failedTip(id: string): string | undefined {
+  return failedIds.value.has(id) ? '注册失败：可能被其它程序占用' : undefined
+}
+
+async function applyNow() {
+  const config = configOfDraft()
   saveShortcuts(config)
   const failed = await applyShortcuts(config)
+  failedIds.value = new Set(failed)
   if (failed.length) {
     const nameOf = (id: string) => {
       const [kind, code] = id.split(':')
@@ -314,15 +395,9 @@ async function applyNow() {
   }
 }
 
-// ---------- 行为：开机自启 / 关闭动作 ----------
+// ---------- 行为：开机自启 ----------
 
 const autostartOn = ref(false)
-
-const CLOSE_ACTION_KEY = 'devbox.closeAction'
-/** 'tray' = 点 ✕ 收进托盘；'exit' = 直接退出。Rust 侧窗口事件按这个值分流。 */
-const closeAction = ref<'tray' | 'exit'>(
-  kvStore.get(CLOSE_ACTION_KEY) === 'exit' ? 'exit' : 'tray'
-)
 
 async function toggleAutostart(value: boolean | string | number) {
   const on = Boolean(value)
@@ -337,18 +412,14 @@ async function toggleAutostart(value: boolean | string | number) {
     ElMessage.error(`设置开机自启失败：${e}`)
   }
 }
-
-function onCloseActionChange(value: 'tray' | 'exit') {
-  closeAction.value = value
-  kvStore.set(CLOSE_ACTION_KEY, value)
-  void invoke('set_close_action', { action: value })
-}
 </script>
 
 <template>
   <div class="settings-page">
     <h2>设置</h2>
-    <p class="desc">外观、全局快捷键与存储位置</p>
+    <p class="desc">
+      外观、全局快捷键与存储位置<span v-if="appVersion"> · v{{ appVersion }}</span>
+    </p>
 
     <!-- 外观 -->
     <div class="section">
@@ -361,6 +432,32 @@ function onCloseActionChange(value: 'tray' | 'exit') {
           {{ opt.label }}
         </el-radio-button>
       </el-radio-group>
+
+      <div class="behavior-row">
+        <div class="behavior-info">
+          <span class="behavior-label">全局背景</span>
+          <span class="behavior-desc">图片复制进数据目录，窗口面板半透明透出</span>
+        </div>
+        <div class="bg-actions">
+          <el-button size="small" @click="onChooseBackground">选择图片</el-button>
+          <el-button v-if="backgroundUrl" size="small" @click="onClearBackground">清除</el-button>
+        </div>
+      </div>
+
+      <div v-if="backgroundUrl" class="behavior-row">
+        <div class="behavior-info">
+          <span class="behavior-label">透明度</span>
+          <span class="behavior-desc">越大背景越明显</span>
+        </div>
+        <el-slider
+          class="bg-slider"
+          :model-value="backgroundOpacity"
+          :min="5"
+          :max="100"
+          :format-tooltip="(v: number) => `${v}%`"
+          @input="setOpacity"
+        />
+      </div>
     </div>
 
     <!-- 行为 -->
@@ -386,7 +483,7 @@ function onCloseActionChange(value: 'tray' | 'exit') {
         <el-radio-group
           :model-value="closeAction"
           size="small"
-          @change="onCloseActionChange($event as 'tray' | 'exit')"
+          @change="setCloseAction($event as CloseAction)"
         >
           <el-radio-button value="tray">最小化到托盘</el-radio-button>
           <el-radio-button value="exit">直接退出</el-radio-button>
@@ -425,9 +522,11 @@ function onCloseActionChange(value: 'tray' | 'exit') {
                       :class="{
                         recording: recording === node.openId,
                         bound: !!recordOf(node.openId),
+                        failed: failedIds.has(node.openId),
                       }"
                       readonly
                       :value="displayAcc(node.openId)"
+                      :title="failedTip(node.openId)"
                       @focus="recording = node.openId"
                       @blur="recording = null"
                       @keydown="onKeydown($event, node.openId)"
@@ -439,9 +538,14 @@ function onCloseActionChange(value: 'tray' | 'exit') {
                 <span class="func-name sub-name">{{ sub.name }}</span>
                 <input
                   class="key-input"
-                  :class="{ recording: recording === sub.id, bound: !!recordOf(sub.id) }"
+                  :class="{
+                    recording: recording === sub.id,
+                    bound: !!recordOf(sub.id),
+                    failed: failedIds.has(sub.id),
+                  }"
                   readonly
                   :value="displayAcc(sub.id)"
+                  :title="failedTip(sub.id)"
                   @focus="recording = sub.id"
                   @blur="recording = null"
                   @keydown="onKeydown($event, sub.id)"
@@ -469,7 +573,7 @@ function onCloseActionChange(value: 'tray' | 'exit') {
         <span class="storage-label">
           数据存放目录
           <span class="storage-tag" :class="{ custom: storage.is_custom }">
-            {{ storage.is_custom ? '自定义' : '系统默认' }}
+            {{ storage.is_custom ? '自定义' : '安装目录' }}
           </span>
         </span>
         <span class="path-text" :title="storage.data_dir">{{ storage.data_dir || '…' }}</span>
@@ -484,6 +588,8 @@ function onCloseActionChange(value: 'tray' | 'exit') {
         <el-button v-if="storage.is_custom" size="small" :disabled="storageChanging" @click="resetDataDir">
           恢复默认
         </el-button>
+        <el-button size="small" @click="exportSettings">导出设置</el-button>
+        <el-button size="small" @click="importSettings">导入设置</el-button>
       </div>
 
       <div class="storage-path">
@@ -499,6 +605,9 @@ function onCloseActionChange(value: 'tray' | 'exit') {
 
       <p class="hint">
         更改数据目录后需重启应用生效；已有数据不会自动迁移，需要保留可在更改前手动复制目录内容。
+      </p>
+      <p class="hint">
+        导出 / 导入覆盖快捷键、收藏、主题、工具配置等全部文本设置，导入后重载页面生效；不含背景图片文件。
       </p>
     </div>
   </div>
@@ -688,6 +797,11 @@ h2 {
   border-color: color-mix(in srgb, var(--app-accent) 45%, transparent);
 }
 
+.key-input.failed {
+  color: #f56c6c;
+  border-color: color-mix(in srgb, #f56c6c 45%, transparent);
+}
+
 .key-input:focus,
 .key-input.recording {
   border-color: var(--app-accent);
@@ -710,6 +824,17 @@ h2 {
   justify-content: space-between;
   gap: 12px;
   padding: 6px 8px;
+}
+
+.bg-actions {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.bg-slider {
+  width: 200px;
+  flex-shrink: 0;
 }
 
 .behavior-row + .behavior-row {

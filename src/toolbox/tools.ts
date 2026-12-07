@@ -1,21 +1,8 @@
-import { type Component } from 'vue'
-import Identity from '../tools/Identity/index.vue'
-import RandomPassword from '../tools/RandomPassword/index.vue'
-import RandomNumber from '../tools/RandomNumber/index.vue'
-import UUID from '../tools/UUID/index.vue'
-import RandomColor from '../tools/RandomColor/index.vue'
-import RandomText from '../tools/RandomText/index.vue'
-import Signature from '../tools/Signature/index.vue'
-import Base64 from '../tools/Base64/index.vue'
-import UrlCodec from '../tools/UrlCodec/index.vue'
-import Pinyin from '../tools/Pinyin/index.vue'
-import Qrcode from '../tools/Qrcode/index.vue'
-import HTMLPreview from '../tools/HTMLPreview/index.vue'
-import TimeConvert from '../tools/TimeConvert/index.vue'
-import TextCompress from '../tools/TextCompress/index.vue'
-import TextTransform from '../tools/TextTransform/index.vue'
-import JsonTool from '../tools/JsonTool/index.vue'
-import TextDiff from '../tools/TextDiff/index.vue'
+import { defineAsyncComponent, type Component } from 'vue'
+
+// 工具组件按需加载：codemirror/qrcode 等重依赖不进首包，打开对应标签时才拉chunk
+const lazy = (loader: () => Promise<Component | { default: Component }>) =>
+  defineAsyncComponent(loader)
 
 export interface Tool {
   code: string
@@ -39,37 +26,37 @@ export const categories: Category[] = [
         code: 'identity',
         explain: '随机身份',
         icon: '',
-        component: Identity,
+        component: lazy(() => import('../tools/Identity/index.vue')),
       },
       {
         code: 'password',
         explain: '随机密码',
         icon: '',
-        component: RandomPassword,
+        component: lazy(() => import('../tools/RandomPassword/index.vue')),
       },
       {
         code: 'number',
         explain: '随机数字',
         icon: '',
-        component: RandomNumber,
+        component: lazy(() => import('../tools/RandomNumber/index.vue')),
       },
       {
         code: 'uuid',
         explain: 'UUID生成',
         icon: '',
-        component: UUID,
+        component: lazy(() => import('../tools/UUID/index.vue')),
       },
       {
         code: 'color',
         explain: '随机颜色',
         icon: '',
-        component: RandomColor,
+        component: lazy(() => import('../tools/RandomColor/index.vue')),
       },
       {
         code: 'randomtext',
         explain: '随机文案',
         icon: '',
-        component: RandomText,
+        component: lazy(() => import('../tools/RandomText/index.vue')),
       },
     ],
   },
@@ -81,37 +68,37 @@ export const categories: Category[] = [
         code: 'signature',
         explain: '加密签名',
         icon: '',
-        component: Signature,
+        component: lazy(() => import('../tools/Signature/index.vue')),
       },
       {
         code: 'base64',
         explain: 'Base64 编解码',
         icon: '',
-        component: Base64,
+        component: lazy(() => import('../tools/Base64/index.vue')),
       },
       {
         code: 'urlcodec',
         explain: 'URL 编解码',
         icon: '',
-        component: UrlCodec,
+        component: lazy(() => import('../tools/UrlCodec/index.vue')),
       },
       {
         code: 'pinyin',
         explain: '中文转拼音',
         icon: '',
-        component: Pinyin,
+        component: lazy(() => import('../tools/Pinyin/index.vue')),
       },
       {
         code: 'qrcode',
         explain: '二维码',
         icon: '',
-        component: Qrcode,
+        component: lazy(() => import('../tools/Qrcode/index.vue')),
       },
       {
         code: 'timeconvert',
         explain: '时间转换',
         icon: '',
-        component: TimeConvert,
+        component: lazy(() => import('../tools/TimeConvert/index.vue')),
       },
     ],
   },
@@ -123,31 +110,31 @@ export const categories: Category[] = [
         code: 'htmlpreview',
         explain: 'HTML预览',
         icon: '',
-        component: HTMLPreview,
+        component: lazy(() => import('../tools/HTMLPreview/index.vue')),
       },
       {
         code: 'textcompress',
         explain: '压缩文本',
         icon: '',
-        component: TextCompress,
+        component: lazy(() => import('../tools/TextCompress/index.vue')),
       },
       {
         code: 'texttransform',
         explain: '文本转换',
         icon: '',
-        component: TextTransform,
+        component: lazy(() => import('../tools/TextTransform/index.vue')),
       },
       {
         code: 'jsontool',
         explain: 'JSON工具',
         icon: '',
-        component: JsonTool,
+        component: lazy(() => import('../tools/JsonTool/index.vue')),
       },
       {
         code: 'textdiff',
         explain: '文本对比',
         icon: '',
-        component: TextDiff,
+        component: lazy(() => import('../tools/TextDiff/index.vue')),
       },
     ],
   },

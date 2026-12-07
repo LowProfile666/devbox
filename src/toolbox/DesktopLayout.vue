@@ -1,7 +1,12 @@
 <script lang="ts" setup>
-import { computed, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
+import { invoke } from '@tauri-apps/api/core'
+import { pinyin } from 'pinyin-pro'
 import { isDark, toggleTheme } from '../host/theme'
+import { closeAction } from '../host/closeAction'
+import { backgroundOpacity, backgroundUrl } from '../host/background'
+import { prettyAccelerator, toggleShortcut } from '../host/shortcuts'
 import { categories, type Tool } from './tools'
 import { useFavorites } from './favorites'
 
@@ -31,15 +36,18 @@ const win = getCurrentWindow()
 const keyword = ref('')
 const searchRef = ref<HTMLInputElement | null>(null)
 
-const allTools = computed(() => categories.flatMap((cat) => cat.tools))
+/** 搜索索引：中文名 / code / 拼音全拼 / 拼音首字母。工具是静态清单，一次建好 */
+const searchIndex = categories.flatMap((cat) => cat.tools).map((tool) => {
+  const full = pinyin(tool.explain, { toneType: 'none', type: 'string' }).replace(/\s/g, '')
+  const first = pinyin(tool.explain, { pattern: 'first', toneType: 'none', type: 'string' }).replace(/\s/g, '')
+  return { tool, hay: `${tool.explain}\n${tool.code}\n${full}\n${first}`.toLowerCase() }
+})
 
 /** 有关键字时切换成扁平搜索结果，为空时走分类列表 */
 const searchResults = computed<Tool[] | null>(() => {
   const kw = keyword.value.trim().toLowerCase()
   if (!kw) return null
-  return allTools.value.filter(
-    (tool) => tool.explain.toLowerCase().includes(kw) || tool.code.toLowerCase().includes(kw)
-  )
+  return searchIndex.filter((row) => row.hay.includes(kw)).map((row) => row.tool)
 })
 
 function isActive(tool: Tool): boolean {
@@ -63,7 +71,7 @@ function toggleMaximize() {
   void win.toggleMaximize()
 }
 
-/** 关闭按钮：Rust 侧拦截了 CloseRequested，实际效果是隐藏到托盘 */
+/** 关闭按钮：Rust 侧拦截 CloseRequested，按关闭动作设置分流（收进托盘 / 直接退出） */
 function closeWindow() {
   void win.close()
 }
@@ -75,12 +83,71 @@ function focusSearch() {
 
 defineExpose({ focusSearch })
 
+// ---------- 窗口位置/大小记忆 ----------
+// Rust 侧只负责读写配置目录里的 JSON；前端在移动/缩放后防抖上报。
+// 最大化时不能用全屏几何覆盖：上报「最后一次正常几何 + maximized 标记」。
+const lastNormal = ref<{ x: number; y: number; width: number; height: number } | null>(null)
+let saveTimer: number | undefined
+const winUnlisteners: (() => void)[] = []
+
+async function captureNormal() {
+  const scale = await win.scaleFactor()
+  const pos = (await win.outerPosition()).toLogical(scale)
+  const size = (await win.innerSize()).toLogical(scale)
+  lastNormal.value = {
+    x: Math.round(pos.x),
+    y: Math.round(pos.y),
+    width: size.width,
+    height: size.height,
+  }
+}
+
+async function reportWindowState() {
+  const maximized = await win.isMaximized()
+  if (!maximized) await captureNormal()
+  const geom = lastNormal.value
+  if (!geom) return
+  void invoke('save_window_state', { state: { ...geom, maximized } })
+}
+
+function scheduleSaveWindowState() {
+  window.clearTimeout(saveTimer)
+  saveTimer = window.setTimeout(() => void reportWindowState(), 400)
+}
+
+onMounted(async () => {
+  // 先记一次初始几何，否则启动即最大化时没有正常几何可上报
+  if (!(await win.isMaximized())) await captureNormal()
+  winUnlisteners.push(
+    await win.onMoved(scheduleSaveWindowState),
+    await win.onResized(scheduleSaveWindowState)
+  )
+})
+
+onUnmounted(() => {
+  window.clearTimeout(saveTimer)
+  winUnlisteners.forEach((off) => off())
+})
+
 // ---------- 标签右键菜单 ----------
 /** 当前弹出的菜单：坐标 + 目标标签 code，null 表示未弹出 */
 const ctxMenu = ref<{ x: number; y: number; code: string } | null>(null)
+const ctxMenuRef = ref<HTMLElement | null>(null)
 
 function openTabMenu(event: MouseEvent, code: string) {
   ctxMenu.value = { x: event.clientX, y: event.clientY, code }
+  // 贴近右/下边缘右键时菜单会出屏被裁：渲染后按实际尺寸收回视口内
+  nextTick(() => {
+    const el = ctxMenuRef.value
+    const menu = ctxMenu.value
+    if (!el || !menu) return
+    if (menu.x + el.offsetWidth > window.innerWidth) {
+      menu.x = Math.max(4, window.innerWidth - el.offsetWidth - 4)
+    }
+    if (menu.y + el.offsetHeight > window.innerHeight) {
+      menu.y = Math.max(4, window.innerHeight - el.offsetHeight - 4)
+    }
+  })
 }
 
 /** 菜单项点击；点空白处由遮罩层直接关掉菜单 */
@@ -95,8 +162,15 @@ function runCtx(action: 'close' | 'close-others' | 'close-left' | 'close-right' 
   else emit('close-all')
 }
 
-/** 该标签左边/右边还有别的标签时，「关闭左侧/右侧」才有意义 */
-function hasTabsLeftOf(code: string): boolean {
+/** 中键关标签：在同一标签上抬起才关（与浏览器手感一致），按住或拖走不触发 */
+const middlePress = ref<string | null>(null)
+
+function onTabMiddleUp(code: string) {
+  if (middlePress.value === code) emit('close', code)
+  middlePress.value = null
+}
+
+/** 该标签左边/右边还有别的标签时，「关闭左侧/右侧」才有意义 */function hasTabsLeftOf(code: string): boolean {
   const idx = props.tabs.findIndex((tab) => tab.code === code)
   return idx > 0
 }
@@ -106,6 +180,44 @@ function hasTabsRightOf(code: string): boolean {
   return idx !== -1 && idx < props.tabs.length - 1
 }
 
+// ---------- 状态栏 / 关闭按钮文案 ----------
+// 快捷键和关闭行为都可自定义，写死文案会在用户改设置后失真，统一读响应式配置
+
+const toggleHint = computed(() =>
+  toggleShortcut.value ? `${prettyAccelerator(toggleShortcut.value)} 唤起 / 隐藏` : '未设置唤起快捷键'
+)
+
+const closeHint = computed(() =>
+  closeAction.value === 'tray' ? '关闭窗口后驻留托盘' : '关闭窗口后直接退出'
+)
+
+const closeBtnTitle = computed(() => (closeAction.value === 'tray' ? '隐藏到托盘' : '退出'))
+
+// ---------- 标签条横向滚动 ----------
+
+const tabbarRef = ref<HTMLElement | null>(null)
+
+/** 标签条只有横向溢出，竖向滚轮量转成横向滚动，否则滚轮在标签条上无任何效果 */
+function onTabbarWheel(event: WheelEvent) {
+  const el = tabbarRef.value
+  if (!el || !event.deltaY) return
+  event.preventDefault()
+  el.scrollLeft += event.deltaY
+}
+
+/** 切换 / 新开标签后把激活标签滚进视区，标签多时否则看不见当前在哪一页。
+ * 不用 smooth：快捷键唤起窗口的瞬间页面可能仍处于隐藏态，平滑动画会被暂停而滚不到位 */
+watch(
+  () => props.activeCode,
+  () => {
+    nextTick(() => {
+      tabbarRef.value
+        ?.querySelector('.tab.active')
+        ?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    })
+  }
+)
+
 // ---------- 侧边栏收藏 ----------
 // 星标按钮点一下即收藏（收藏 = 提到侧边栏最上方的「收藏」分组，原分类里隐藏）。
 // 状态在 favorites.ts 里维护：主页的收藏栏要和这里共用同一份。
@@ -114,7 +226,13 @@ const { favoriteTools, isFavorite, toggleFavorite } = useFavorites()
 </script>
 
 <template>
-  <div class="app-root">
+  <div
+    class="app-root"
+    :class="{ 'has-bg': !!backgroundUrl }"
+    :style="{ '--bg-veil': `${100 - backgroundOpacity}%` }"
+  >
+    <!-- 全局背景层：自身不透明，透出程度统一由壳面的 --bg-veil 罩控制 -->
+    <div v-if="backgroundUrl" class="bg-layer" :style="{ backgroundImage: `url('${backgroundUrl}')` }"></div>
     <!-- data-tauri-drag-region 标记可拖拽区域：按住这里能移动无边框窗口，双击最大化 -->
     <header class="titlebar" data-tauri-drag-region>
       <div class="brand" data-tauri-drag-region>
@@ -185,7 +303,7 @@ const { favoriteTools, isFavorite, toggleFavorite } = useFavorites()
             />
           </svg>
         </button>
-        <button class="win-btn win-btn-close" title="隐藏到托盘" @click="closeWindow">
+        <button class="win-btn win-btn-close" :title="closeBtnTitle" @click="closeWindow">
           <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
             <path
               d="M2.5 2.5l5 5M7.5 2.5l-5 5"
@@ -277,7 +395,7 @@ const { favoriteTools, isFavorite, toggleFavorite } = useFavorites()
 
       <main class="content">
         <!-- 主页 tab 常驻，不允许关闭；activeCode 为空串时激活 -->
-        <div class="tabbar">
+        <div ref="tabbarRef" class="tabbar" @wheel="onTabbarWheel">
           <div class="tab home-tab" :class="{ active: activeCode === '' }" @click="emit('select', '')">
             <span class="tab-name">主页</span>
           </div>
@@ -287,6 +405,8 @@ const { favoriteTools, isFavorite, toggleFavorite } = useFavorites()
             class="tab"
             :class="{ active: tab.code === activeCode }"
             @click="emit('select', tab.code)"
+            @mousedown.middle.prevent="middlePress = tab.code"
+            @mouseup.middle.prevent="onTabMiddleUp(tab.code)"
             @contextmenu.prevent="openTabMenu($event, tab.code)"
           >
             <span class="tab-name">{{ tab.explain }}</span>
@@ -301,14 +421,15 @@ const { favoriteTools, isFavorite, toggleFavorite } = useFavorites()
     </div>
 
     <footer class="statusbar">
-      <span class="hint">Alt + Space 唤起 / 隐藏</span>
+      <span class="hint">{{ toggleHint }}</span>
       <span class="spacer"></span>
-      <span class="hint">关闭窗口后驻留托盘</span>
+      <span class="hint">{{ closeHint }}</span>
     </footer>
 
     <!-- 标签右键菜单：透明遮罩负责点空白关闭，菜单本体浮在遮罩之上 -->
     <div v-if="ctxMenu" class="ctx-overlay" @mousedown="ctxMenu = null">
       <div
+        ref="ctxMenuRef"
         class="ctx-menu"
         :style="{ left: ctxMenu.x + 'px', top: ctxMenu.y + 'px' }"
         @mousedown.stop
@@ -335,6 +456,57 @@ const { favoriteTools, isFavorite, toggleFavorite } = useFavorites()
   height: 100%;
   background: var(--app-bg);
   color: var(--app-text);
+}
+
+/* ---------- 全局背景 ---------- */
+/* 背景层 z 轴 0：压在 body 的普通流背景之上；三块壳面抬到 z 轴 1 并半透明透出图片。
+   不能用负 z 轴——html/body 都设了不透明背景，负 z 层会被 body 背景盖住 */
+.bg-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  pointer-events: none;
+}
+
+.has-bg > .titlebar,
+.has-bg > .body,
+.has-bg > .statusbar {
+  position: relative;
+  z-index: 1;
+}
+
+/* 透出程度统一由 --bg-veil（= 100 - 透明度设置）控制，壳面与内容区同一比例，
+   不会出现菜单和主页面透明度不一致；右键菜单等浮层不在此列，保持不透明 */
+.has-bg .titlebar,
+.has-bg .statusbar {
+  background: color-mix(in srgb, var(--app-titlebar) var(--bg-veil), transparent);
+}
+
+.has-bg .sidebar,
+.has-bg .tabbar {
+  background: color-mix(in srgb, var(--app-bg-soft) var(--bg-veil), transparent);
+}
+
+.has-bg .pane {
+  background: color-mix(in srgb, var(--app-bg) var(--bg-veil), transparent);
+}
+
+/* 卡片/按钮/表格等元素表面跟随同一透明度：--bg-* 换半透明版本，
+   Element Plus 表面变量映射到同色系，否则按钮表格不透明会挡住背景；
+   弹窗/消息等浮层挂在 body 下不受影响，保持不透明 */
+.app-root.has-bg {
+  --bg-card: color-mix(in srgb, var(--solid-card) var(--bg-veil), transparent);
+  --bg-title: color-mix(in srgb, var(--solid-title) var(--bg-veil), transparent);
+  --bg-hover: color-mix(in srgb, var(--solid-hover) var(--bg-veil), transparent);
+  --bg-main: color-mix(in srgb, var(--solid-main) var(--bg-veil), transparent);
+  --el-bg-color: var(--bg-card);
+  --el-bg-color-overlay: var(--bg-card);
+  --el-fill-color-blank: var(--bg-card);
+  --el-fill-color-light: var(--bg-hover);
+  --el-fill-color-lighter: var(--bg-card);
 }
 
 /* ---------- 标题栏 ---------- */
@@ -553,8 +725,22 @@ const { favoriteTools, isFavorite, toggleFavorite } = useFavorites()
   border-bottom: 1px solid var(--app-border);
 }
 
+/* 溢出时露出细滚动条：既能拖，也是「后面还有标签」的视觉提示 */
 .tabbar::-webkit-scrollbar {
-  height: 0;
+  height: 5px;
+}
+
+.tabbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.tabbar::-webkit-scrollbar-thumb {
+  background: var(--app-border);
+  border-radius: 3px;
+}
+
+.tabbar::-webkit-scrollbar-thumb:hover {
+  background: var(--app-text-soft);
 }
 
 .tab {

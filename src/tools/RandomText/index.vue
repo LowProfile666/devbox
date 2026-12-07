@@ -37,7 +37,7 @@ const fullText = computed(() =>
   quote.value ? `${quote.value.content} —— ${quote.value.author}《${quote.value.origin}》` : ''
 )
 
-async function fetchWithTimeout(url: string, ms = 6000): Promise<Response> {
+async function fetchWithTimeout(url: string, ms = 3000): Promise<Response> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), ms)
   try {
@@ -220,7 +220,7 @@ h2 {
   position: relative;
   padding: 18px 16px 14px;
   background: var(--bg-card);
-  border: 1px solid var(--border-color));
+  border: 1px solid var(--border-color);
   border-radius: 8px;
   cursor: pointer;
   transition: border-color 0.15s;

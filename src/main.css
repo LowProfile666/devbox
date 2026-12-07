@@ -26,11 +26,17 @@
   --active-bg: #e8ecf8;
 
   /* 工具组件里 var(--bg-*, 兜底色) 用的变量：必须在这里补齐，
-     否则暗色模式下会退回兜底的浅色，出现白块 */
-  --bg-card: #ffffff;
-  --bg-title: #fafafa;
-  --bg-hover: #f5f7ff;
-  --bg-main: #f7f8fa;
+     否则暗色模式下会退回兜底的浅色，出现白块。
+     不透明原色另存一份 solid twin：全局背景开启时 --bg-* 要换成半透明版本，
+     自定义属性不能自引用，混色只能引用 twin */
+  --solid-card: #ffffff;
+  --solid-title: #fafafa;
+  --solid-hover: #f5f7ff;
+  --solid-main: #f7f8fa;
+  --bg-card: var(--solid-card);
+  --bg-title: var(--solid-title);
+  --bg-hover: var(--solid-hover);
+  --bg-main: var(--solid-main);
 
   --app-bg: #ffffff;
   --app-bg-soft: #f7f8fa;
@@ -53,10 +59,14 @@ html.dark {
   --hover-bg: #323337;
   --active-bg: #35384a;
 
-  --bg-card: #26272b;
-  --bg-title: #2c2d31;
-  --bg-hover: #323337;
-  --bg-main: #1e1f22;
+  --solid-card: #26272b;
+  --solid-title: #2c2d31;
+  --solid-hover: #323337;
+  --solid-main: #1e1f22;
+  --bg-card: var(--solid-card);
+  --bg-title: var(--solid-title);
+  --bg-hover: var(--solid-hover);
+  --bg-main: var(--solid-main);
 
   --app-bg: #1e1f22;
   --app-bg-soft: #26272b;

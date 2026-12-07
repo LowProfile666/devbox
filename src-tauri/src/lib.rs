@@ -14,8 +14,23 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 const MAIN_WINDOW: &str = "main";
 
-/// 自定义数据目录的标记文件名，放在 app_config_dir（跟随 identifier，永远稳定可寻址）
+/// 自定义数据目录的标记文件名；标记放在默认数据目录（安装目录/data）里
 const DATA_DIR_MARKER: &str = "data-dir.txt";
+
+/// 默认数据目录：安装目录下的 data/——不在系统盘落任何数据。
+/// 安装目录不可写（如未提权装进 Program Files）时回落系统数据目录，保证功能可用。
+fn default_data_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
+    let dir = app.path().resource_dir().ok()?.join("data");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return app.path().app_local_data_dir().ok();
+    }
+    Some(dir)
+}
+
+/// 生效的数据目录：用户自定义（标记文件）优先，否则安装目录默认
+fn effective_data_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
+    custom_data_dir(app).or_else(|| default_data_dir(app))
+}
 
 /// 点 ✕（关闭窗口）时的动作：'tray' = 隐藏到托盘，'exit' = 直接退出。
 /// 值由前端持久化（localStorage），启动后和修改设置时经 set_close_action 同步给 Rust。
@@ -55,7 +70,10 @@ struct StorageInfo {
 
 /// 读取自定义数据目录标记；目录不存在时视为无效，回落默认
 fn custom_data_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
-    let marker = app.path().app_config_dir().ok()?.join(DATA_DIR_MARKER);
+    let marker = PathBuf::from(marker_path(app));
+    if marker.as_os_str().is_empty() {
+        return None;
+    }
     let raw = std::fs::read_to_string(marker).ok()?;
     let trimmed = raw.trim().to_string();
     if trimmed.is_empty() {
@@ -70,9 +88,7 @@ fn custom_data_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
 }
 
 fn marker_path(app: &tauri::AppHandle) -> String {
-    app.path()
-        .app_config_dir()
-        .ok()
+    default_data_dir(app)
         .map(|d| d.join(DATA_DIR_MARKER).to_string_lossy().into_owned())
         .unwrap_or_default()
 }
@@ -187,9 +203,7 @@ fn clean_cache_dirs(data_dir: &Path) -> u64 {
 /// 当前存储信息：数据目录 + 自定义标记文件位置 + 可清理缓存大小
 #[tauri::command]
 fn storage_info(app: tauri::AppHandle) -> StorageInfo {
-    let default_dir = app
-        .path()
-        .app_local_data_dir()
+    let default_dir = default_data_dir(&app)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     let custom = custom_data_dir(&app);
@@ -214,8 +228,7 @@ fn storage_info(app: tauri::AppHandle) -> StorageInfo {
 /// 只删缓存目录，Local Storage 等真实数据不动。
 #[tauri::command]
 fn clean_webview_cache(app: tauri::AppHandle) -> u64 {
-    let data_dir = custom_data_dir(&app)
-        .unwrap_or_else(|| app.path().app_local_data_dir().unwrap_or_default());
+    let data_dir = effective_data_dir(&app).unwrap_or_default();
     if data_dir.as_os_str().is_empty() {
         return 0;
     }
@@ -225,11 +238,10 @@ fn clean_webview_cache(app: tauri::AppHandle) -> u64 {
 /// 设置自定义数据目录；传 None 恢复默认。写的是标记文件，重启后才生效。
 #[tauri::command]
 fn set_data_dir(app: tauri::AppHandle, path: Option<String>) -> Result<(), String> {
-    let marker = app
-        .path()
-        .app_config_dir()
-        .map(|d| d.join(DATA_DIR_MARKER))
-        .map_err(|e| e.to_string())?;
+    let marker = PathBuf::from(marker_path(&app));
+    if marker.as_os_str().is_empty() {
+        return Err("无法定位数据目录".into());
+    }
     if let Some(parent) = marker.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -256,6 +268,144 @@ async fn pick_folder() -> Option<String> {
         .set_title("选择数据存放目录")
         .pick_folder()
         .map(|p| p.to_string_lossy().into_owned())
+}
+
+// ---------- 全局背景 ----------
+// 图片统一复制进数据目录的 background/ 下（源文件被移动/删除不影响已设置的背景），
+// 前端拿 data URL 直接当 CSS 背景，不走 asset 协议、不受自定义数据目录影响。
+
+const BG_EXTS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
+
+fn background_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
+    let base = effective_data_dir(app)?;
+    Some(base.join("background"))
+}
+
+/// 原生图片选择框；取消返回 None
+#[tauri::command]
+async fn pick_image() -> Option<String> {
+    rfd::FileDialog::new()
+        .set_title("选择背景图片")
+        .add_filter("图片", &BG_EXTS)
+        .pick_file()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// 设置背景：把选中的图片复制进数据目录（扩展名白名单）；传 None 清除
+#[tauri::command]
+fn set_background(app: tauri::AppHandle, path: Option<String>) -> Result<(), String> {
+    let dir = background_dir(&app).ok_or("无法定位数据目录")?;
+    if dir.is_dir() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let Some(p) = path else { return Ok(()) };
+    let src = PathBuf::from(p);
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_lowercase())
+        .unwrap_or_default();
+    if !BG_EXTS.contains(&ext.as_str()) {
+        return Err("不支持的图片格式".into());
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::copy(&src, dir.join(format!("background.{ext}"))).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 当前背景图的 data URL；没设置返回 None
+#[tauri::command]
+fn get_background(app: tauri::AppHandle) -> Option<String> {
+    use base64::Engine;
+    let dir = background_dir(&app)?;
+    let file = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map_or(false, |n| n.starts_with("background."))
+        })?;
+    let ext = file.extension()?.to_str()?.to_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        _ => return None,
+    };
+    let bytes = std::fs::read(file).ok()?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Some(format!("data:{mime};base64,{b64}"))
+}
+
+// ---------- 窗口位置/大小记忆 ----------
+// 状态文件放默认数据目录（安装目录/data），不随用户自定义数据目录走。
+// 最大化时前端传「最后一次正常几何 + maximized 标记」，避免把全屏尺寸当正常尺寸存下来。
+
+const WINDOW_STATE_FILE: &str = "window-state.json";
+
+#[derive(Serialize, Deserialize, Clone)]
+struct WindowState {
+    x: i32,
+    y: i32,
+    width: f64,
+    height: f64,
+    maximized: bool,
+}
+
+fn load_window_state(app: &tauri::AppHandle) -> Option<WindowState> {
+    let path = default_data_dir(app)?.join(WINDOW_STATE_FILE);
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// 前端拖拽/缩放防抖后上报（逻辑坐标）
+#[tauri::command]
+fn save_window_state(app: tauri::AppHandle, state: WindowState) {
+    let Some(dir) = default_data_dir(&app) else {
+        return;
+    };
+    if let Ok(raw) = serde_json::to_string(&state) {
+        let _ = std::fs::write(dir.join(WINDOW_STATE_FILE), raw);
+    }
+}
+
+// ---------- 设置导出 / 导入 ----------
+
+/// 导出设置的另存对话框；返回实际写入的路径，取消返回 None
+#[tauri::command]
+async fn export_text_file(content: String) -> Option<String> {
+    let handle = rfd::AsyncFileDialog::new()
+        .set_title("导出设置")
+        .set_file_name("devbox-settings.json")
+        .add_filter("JSON", &["json"])
+        .save_file()
+        .await?;
+    let path = handle.path().to_path_buf();
+    std::fs::write(&path, content.as_bytes()).ok()?;
+    Some(path.to_string_lossy().into_owned())
+}
+
+/// 导入设置的选文件对话框；返回文件内容，取消返回 None
+#[tauri::command]
+async fn read_text_file() -> Option<String> {
+    let handle = rfd::AsyncFileDialog::new()
+        .set_title("导入设置")
+        .add_filter("JSON", &["json"])
+        .pick_file()
+        .await?;
+    std::fs::read_to_string(handle.path()).ok()
+}
+
+/// 应用版本号，设置页展示用
+#[tauri::command]
+fn app_version(app: tauri::AppHandle) -> String {
+    app.package_info().version.to_string()
 }
 
 /// 调起系统截图工具的框选模式（等价于 Win+Shift+S）。
@@ -349,6 +499,10 @@ pub fn run() {
             MacosLauncher::LaunchAgent,
             None,
         ))
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            // 二次启动：不开新进程，把已有实例的窗口唤起
+            show_main(app);
+        }))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
@@ -385,6 +539,13 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             set_shortcuts,
             set_close_action,
+            save_window_state,
+            export_text_file,
+            read_text_file,
+            app_version,
+            pick_image,
+            set_background,
+            get_background,
             storage_info,
             set_data_dir,
             pick_folder,
@@ -403,10 +564,36 @@ pub fn run() {
                 .center()
                 .resizable(true)
                 .decorations(false);
-            if let Some(dir) = custom_data_dir(app.handle()) {
+            // 数据目录默认在安装目录下（不落系统盘）；用户自定义时以标记文件为准
+            if let Some(dir) = effective_data_dir(app.handle()) {
                 builder = builder.data_directory(dir);
             }
-            builder.build()?;
+            // 恢复上次的位置/大小；位置已落在当前所有屏幕外（拔显示器等）时只恢复大小，仍走居中
+            let saved_state = load_window_state(app.handle());
+            if let Some(ws) = &saved_state {
+                builder = builder.inner_size(ws.width, ws.height);
+                let on_screen = app
+                    .handle()
+                    .available_monitors()
+                    .map(|monitors| {
+                        monitors.iter().any(|m| {
+                            let p = m.position();
+                            let s = m.size();
+                            ws.x >= p.x - 100
+                                && ws.x < p.x + s.width as i32
+                                && ws.y >= p.y - 100
+                                && ws.y < p.y + s.height as i32
+                        })
+                    })
+                    .unwrap_or(false);
+                if on_screen {
+                    builder = builder.position(ws.x as f64, ws.y as f64);
+                }
+            }
+            let window = builder.build()?;
+            if saved_state.as_ref().map(|s| s.maximized).unwrap_or(false) {
+                let _ = window.maximize();
+            }
 
             // 兜底默认：前端挂载后会下发用户配置，set_shortcuts 会先把这张表清空重建
             if let Ok(shortcut) = "Alt+Space".parse::<Shortcut>() {
@@ -418,8 +605,9 @@ pub fn run() {
             }
 
             let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+            let theme_item = MenuItem::with_id(app, "theme", "切换浅色 / 深色", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+            let menu = Menu::with_items(app, &[&show_item, &theme_item, &quit_item])?;
 
             let mut tray = TrayIconBuilder::with_id("main-tray")
                 .tooltip("开发百宝箱")
@@ -428,6 +616,10 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => show_main(app),
+                    // 主题状态在前端（html 类 + localStorage），Rust 只转发事件
+                    "theme" => {
+                        let _ = app.emit("tray-toggle-theme", ());
+                    }
                     "quit" => app.exit(0),
                     _ => {}
                 })
