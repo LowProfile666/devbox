@@ -38,6 +38,13 @@ export const toolSchemas = {
     source: 'poem' as 'poem' | 'hitokoto',
     hitokotoCats: ['d', 'i', 'k'] as string[],
   },
+  /** 文本对比：视图与三个忽略开关 */
+  textdiff: {
+    viewMode: 'split' as 'split' | 'unified',
+    ignoreCase: false,
+    ignoreWhitespace: false,
+    ignoreBlankLines: false,
+  },
   // uuid / color 等无可配置项的工具不声明，快捷键动作用固定生成逻辑
 } satisfies Record<string, Record<string, unknown>>
 
